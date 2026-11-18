@@ -18,7 +18,6 @@ use keystore2_crypto::{
     parse_subject_from_certificate, resign_leaf_certificate, verify_certificate_signed_by,
 };
 use log::{info, warn};
-use rustutils::android::system_properties;
 
 use packagemanager_aidl::aidl::android::content::pm::IPackageManagerNative::IPackageManagerNative;
 use std::collections::HashMap;
@@ -190,10 +189,6 @@ fn load_config_from_runtime_file() -> Result<CompatAttestConfig> {
         }
     }
 
-    let active = enabled && !keybox_path.is_empty();
-    let _ = system_properties::write("sys.keystore_compat.active", if active { "1" } else { "0" });
-    let _ = system_properties::write("sys.tee_simulator.active", if active { "1" } else { "0" });
-
     Ok(CompatAttestConfig {
         enabled,
         mode,
@@ -208,7 +203,7 @@ fn decide_action_for_mode(
     _is_attest_key_request: bool,
     has_original_chain: bool,
 ) -> CompatAttestAction {
-    if !enabled {
+    if !enabled || !has_original_chain {
         return CompatAttestAction::Skip;
     }
 
@@ -1533,6 +1528,10 @@ pub(crate) fn maybe_override_certificate_chain_for_uid(
     attest_key_descriptor: Option<&KeyDescriptor>,
     creation_result: &mut KeyCreationResult,
 ) {
+    if !has_attestation_challenge(creation_params) || creation_result.certificateChain.is_empty() {
+        return;
+    }
+
     let user = caller_uid.owning_user();
     let cfg = match load_config_for_user(user) {
         Ok(cfg) => cfg,
@@ -1583,10 +1582,10 @@ pub(crate) fn maybe_override_certificate_chain_for_uid(
             );
             return;
         };
-        if creation_result.certificateChain.is_empty() {
+        let Some(leaf) = creation_result.certificateChain.first() else {
             return;
-        }
-        let original_leaf = creation_result.certificateChain[0].encodedCertificate.clone();
+        };
+        let original_leaf = leaf.encodedCertificate.clone();
         let resigned_leaf = match resign_leaf_certificate(&original_leaf, &state.signer_cert, &state.signer_key)
         {
             Ok(v) => v,
@@ -1650,7 +1649,10 @@ pub(crate) fn maybe_override_certificate_chain_for_uid(
         }
     };
 
-    let original_leaf = creation_result.certificateChain[0].encodedCertificate.clone();
+    let Some(leaf) = creation_result.certificateChain.first() else {
+        return;
+    };
+    let original_leaf = leaf.encodedCertificate.clone();
     let tracked_forced_family = attest_key_descriptor
         .and_then(|d| normalize_alias(d.alias.as_deref()))
         .and_then(|alias| get_tracked_attest_key_algorithm(caller_uid, &alias))
@@ -1788,4 +1790,34 @@ pub(crate) fn maybe_override_certificate_chain_for_uid(
         chain_name_summary,
         keyattestation_steps
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_chains_are_never_patched() {
+        for mode in [CompatAttestMode::Patch, CompatAttestMode::Generate, CompatAttestMode::Auto] {
+            for attest_key in [false, true] {
+                assert_eq!(decide_action_for_mode(true, mode, attest_key, false), CompatAttestAction::Skip);
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_compatibility_preserves_all_chains() {
+        for mode in [CompatAttestMode::Patch, CompatAttestMode::Generate, CompatAttestMode::Auto] {
+            for has_chain in [false, true] {
+                assert_eq!(decide_action_for_mode(false, mode, false, has_chain), CompatAttestAction::Skip);
+            }
+        }
+    }
+
+    #[test]
+    fn existing_chains_keep_the_configured_action() {
+        assert_eq!(decide_action_for_mode(true, CompatAttestMode::Patch, false, true), CompatAttestAction::PatchExistingChain);
+        assert_eq!(decide_action_for_mode(true, CompatAttestMode::Auto, false, true), CompatAttestAction::PatchExistingChain);
+        assert_eq!(decide_action_for_mode(true, CompatAttestMode::Generate, false, true), CompatAttestAction::GenerateSoftwareChain);
+    }
 }
